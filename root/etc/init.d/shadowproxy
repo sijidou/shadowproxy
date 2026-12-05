@@ -4,255 +4,440 @@ START=90
 STOP=15
 USE_PROCD=1
 
-NAME=shadowproxy
+extra_command "ifup_check" "Check NAT and TPROXY rules on WAN up"
+
+NAME="shadowproxy"
 CONF_DIR="/etc/$NAME"
 RUN_DIR="/var/run/$NAME"
+LOCK_DIR="/var/lock/${NAME}.lock"
+LOCK_HELD=0
 NOFILE_LIMIT="65536"
 PROXY_FWMARK="0xfe"
 PROXY_TABLE="803"
+PROXY_RULE_PREF="100"
 
 _info() {
-    logger -p 6 -t "$NAME" "$1"
+	logger -p 6 -t "$NAME" "$1"
 }
 
 _error() {
-    logger -p 3 -t "$NAME" "$1"
+	logger -p 3 -t "$NAME" "$1"
 }
 
 prepare_run_dir() {
-    [ -d "$RUN_DIR" ] || mkdir -p -m 0755 "$RUN_DIR"
+	[ -d "$RUN_DIR" ] || mkdir -p -m 0755 "$RUN_DIR"
+}
+
+release_lock() {
+	if [ "$LOCK_HELD" -eq 1 ]; then
+		rm -rf "$LOCK_DIR" 2>/dev/null
+		LOCK_HELD=0
+	fi
+}
+
+acquire_lock() {
+	local tries=0
+	local old_pid=""
+	mkdir -p /var/lock 2>/dev/null
+
+	while ! mkdir "$LOCK_DIR" 2>/dev/null; do
+		if [ -f "$LOCK_DIR/pid" ]; then
+			old_pid="$(cat "$LOCK_DIR/pid" 2>/dev/null)"
+			if [ -n "$old_pid" ] && ! kill -0 "$old_pid" 2>/dev/null; then
+				rm -rf "$LOCK_DIR" 2>/dev/null
+				continue
+			fi
+		fi
+		tries=$((tries + 1))
+		if [ "$tries" -ge 30 ]; then
+			_error "Timeout waiting for lock $LOCK_DIR."
+			return 1
+		fi
+		sleep 1
+	done
+
+	echo "$$" > "$LOCK_DIR/pid" 2>/dev/null
+	LOCK_HELD=1
+	trap 'release_lock' EXIT HUP INT TERM
+	return 0
+}
+
+uci_get_main() {
+	local key="$1"
+	local def="$2"
+	local val
+
+	val="$(uci -q get shadowproxy.@main[0]."$key")"
+	[ -z "$val" ] && val="$(uci -q get shadowproxy.main."$key")"
+	echo "${val:-$def}"
 }
 
 get_tproxy_port() {
-    local port
-    port="$(uci -q get shadowproxy.@main[0].redir_port)"
-    [ -z "$port" ] && port="$(uci -q get shadowproxy.main.redir_port)"
-    echo "${port:-60080}"
+	uci_get_main "redir_port" "60080"
+}
+
+get_all_wan_ifaces() {
+	local ifaces="" z net zname zmasq
+
+	for z in $(uci -q show firewall | sed -n 's/^firewall\.\([^.]*\)=zone$/\1/p'); do
+		zname="$(uci -q get firewall."$z".name)"
+		zmasq="$(uci -q get firewall."$z".masq)"
+		case "$zname" in
+			wan*|WAN*) ;;
+			*) [ "$zmasq" = "1" ] || continue ;;
+		esac
+		for net in $(uci -q get firewall."$z".network); do
+			ifaces="$ifaces $net"
+		done
+	done
+
+	. /lib/functions/network.sh
+	local wan_if wan6_if
+	network_find_wan wan_if
+	network_find_wan6 wan6_if
+	[ -n "$wan_if" ] && ifaces="$ifaces $wan_if"
+	[ -n "$wan6_if" ] && ifaces="$ifaces $wan6_if"
+
+	printf '%s\n' $ifaces | awk 'NF && !seen[$0]++'
 }
 
 check_wan_nat() {
-    local dev active_devs="" nat_rules="" jumpline=""
-    
-    active_devs=$( (ip -4 route show default 2>/dev/null; ip -6 route show default 2>/dev/null) | awk '/default/ {for(i=1;i<=NF;i++) if($i=="dev") print $(i+1)}' | sort -u )
+	local dev active_devs nat_rules missing=""
 
-    [ -z "$active_devs" ] && return 0
+	active_devs="$(ip -4 route show default 2>/dev/null | awk '/default/ {for (i=1; i<=NF; i++) if ($i == "dev") print $(i+1)}' | sort -u)"
+	[ -z "$active_devs" ] && return 0
 
-    nat_rules="$(nft list chain inet fw4 srcnat 2>/dev/null)"
+	nat_rules="$(nft list chain inet fw4 srcnat 2>/dev/null)"
+	[ -z "$nat_rules" ] && return 0
 
-    for dev in $active_devs; do
-        jumpline="$(echo "$nat_rules" | grep -w "$dev")"
-        
-        if [ -n "$jumpline" ]; then
-            return 0
-        fi
-    done
+	for dev in $active_devs; do
+		if ! printf '%s\n' "$nat_rules" | grep -Fq "\"$dev\""; then
+			missing="$missing $dev"
+		fi
+	done
 
-    _info "NAT missing for active routing interfaces: $active_devs. Firewall state seems broken."
+	[ -z "$missing" ] && return 0
 
-    if [ -f "/var/run/fw4.lock" ]; then
-        _info "fw4 is currently locked, skipping reload to prevent race conditions."
-        return 0
-    fi
+	_info "IPv4 NAT missing for active WAN interfaces:${missing}. Checking fw4 state..."
 
-    _info "Triggering asynchronous firewall self-healing for active devices..."
-    (fw4 reload >/dev/null 2>&1 || /etc/init.d/firewall reload >/dev/null 2>&1) &
+	if [ -f "/var/lock/fw4.lock" ] || [ -f "/var/run/fw4.lock" ]; then
+		_info "fw4 is currently locked, skipping reload to prevent race conditions."
+		return 0
+	fi
+
+	_info "Triggering asynchronous firewall self-healing..."
+	(fw4 reload >/dev/null 2>&1 || /etc/init.d/firewall reload >/dev/null 2>&1) &
 }
 
 generate_config_json() {
-    prepare_run_dir
-    
-    local template_file="$CONF_DIR/config.uc"
-    local target_file="$RUN_DIR/config.json"
-    
-    if [ ! -f "$template_file" ]; then
-        _error "ucode script $template_file not found!"
-        return 1
-    fi
+	prepare_run_dir
 
-    if ! command -v ucode >/dev/null 2>&1; then
-        _error "ucode binary not found! Please install ucode package."
-        return 1
-    fi
+	local template_file="$CONF_DIR/config.uc"
+	local target_file="$RUN_DIR/config.json"
+	local tmp_file="${target_file}.tmp.$$"
+	local err_log="$RUN_DIR/ucode_error.log.$$"
+	local server_count parsed_nofile
 
-    if ! ucode "$template_file" > "$target_file.tmp" 2>/dev/null; then
-        _error "Failed to generate JSON config via ucode AST."
-        rm -f "$target_file.tmp"
-        return 1
-    fi
+	if [ ! -f "$template_file" ]; then
+		_error "ucode script $template_file not found!"
+		return 1
+	fi
 
-    if ! eval "$(awk -F'[:=]' '
-        /"servers": *\[ *\]/ { empty_servers=1 }
-        /"servers": *\[/ { found_servers=1 }
-        /"nofile":/ { gsub(/[^0-9]/, "", $2); if ($2 != "") limit=$2 }
-        END {
-            if (!found_servers || empty_servers) exit 1;
-            print "NOFILE_LIMIT=" (limit ? limit : 524288)
-        }
-    ' "$target_file.tmp" 2>/dev/null)"; then
-        _error "No enabled server generated by ucode (or validation failed), aborting."
-        rm -f "$target_file.tmp"
-        return 1
-    fi
+	if ! command -v ucode >/dev/null 2>&1; then
+		_error "ucode binary not found! Please install ucode package."
+		return 1
+	fi
 
-    mv -f "$target_file.tmp" "$target_file"
-    return 0
-}
+	if ! ucode "$template_file" > "$tmp_file" 2>"$err_log"; then
+		_error "Failed to generate JSON config via ucode: $(cat "$err_log" 2>/dev/null)"
+		rm -f "$tmp_file" "$err_log"
+		return 1
+	fi
+	rm -f "$err_log"
 
-clear_route() {
-    local fam
-    for fam in "-4" "-6"; do
-        while ip $fam rule del fwmark $PROXY_FWMARK table $PROXY_TABLE 2>/dev/null; do :; done
-        ip $fam route flush table $PROXY_TABLE 2>/dev/null || true
-    done
-}
+	server_count="$(jsonfilter -i "$tmp_file" -e '@.servers[*].server' 2>/dev/null | wc -l)"
+	if [ "${server_count:-0}" -le 0 ]; then
+		_error "No enabled server generated by ucode (or invalid JSON), aborting."
+		rm -f "$tmp_file"
+		return 1
+	fi
 
-config_route() {
-    clear_route
-    local fam any
-    for fam in "-4" "-6"; do
-        [ "$fam" = "-4" ] && any="0.0.0.0/0" || any="::/0"
-        ip $fam rule add fwmark $PROXY_FWMARK table $PROXY_TABLE 2>/dev/null
-        ip $fam route replace local $any dev lo table $PROXY_TABLE 2>/dev/null
-    done
-}
+	parsed_nofile="$(jsonfilter -i "$tmp_file" -e '@.nofile' 2>/dev/null)"
+	case "$parsed_nofile" in
+		''|*[!0-9]*) NOFILE_LIMIT="65536" ;;
+		*) NOFILE_LIMIT="$parsed_nofile" ;;
+	esac
 
-update_nftables() {
-    local atomic_file="$RUN_DIR/shadowproxy_atomic.nft"
-    local error_log="$RUN_DIR/nft_error.log"
-    local tproxy_port
-    prepare_run_dir
-
-    tproxy_port="$(get_tproxy_port)"
-
-    if [ "$tproxy_port" = "0" ] || [ -z "$tproxy_port" ]; then
-        _info "redir_port is set to 0 (TPROXY disabled). Cleaning up mangle table and skipping nftables rules."
-        nft destroy table inet shadowproxy-mangle 2>/dev/null || true
-        rm -f "$atomic_file" "$error_log"
-        return 0
-    fi
-
-    if [ ! -f "$CONF_DIR/shadowproxy.nft" ]; then
-        _error "$CONF_DIR/shadowproxy.nft missing!"
-        return 1
-    fi
-
-    _info "Applying nftables rules with TPROXY port: ${tproxy_port}"
-
-    {
-        echo "table inet shadowproxy-mangle {}"
-        echo "delete table inet shadowproxy-mangle"
-        cat "$CONF_DIR/shadowproxy.nft"
-        
-        if [ -f "$CONF_DIR/bypass_ipset.acl" ]; then
-            awk '
-                BEGIN {
-                    v4 = "add element inet shadowproxy-mangle whitelist_v4_set {\n"
-                    v6 = "add element inet shadowproxy-mangle whitelist_v6_set {\n"
-                }
-                /^[^#[:space:]]/ {
-                    if ($0 ~ /\./) v4 = v4 "  " $0 ",\n"
-                    else if ($0 ~ /:/) v6 = v6 "  " $0 ",\n"
-                }
-                END {
-                    if (v4 ~ /,/) print v4 "}"
-                    if (v6 ~ /,/) print v6 "}"
-                }
-            ' "$CONF_DIR/bypass_ipset.acl"
-        fi
-    } > "$atomic_file"
-
-    if ! nft -f "$atomic_file" -Dtproxy_port="${tproxy_port}" 2>"$error_log"; then
-        _error "Failed to load nftables rules atomically! Error details:"
-        _error "$(cat "$error_log")"
-        return 1
-    else
-        _info "Nftables rules loaded successfully."
-        rm -f "$error_log"
-    fi
+	mv -f "$tmp_file" "$target_file"
+	return 0
 }
 
 update_proxy_domains() {
-    _info "Updating custom proxy domains in RAM..."
-    prepare_run_dir
-    
-    local base_acl="$CONF_DIR/shadowproxy-dns-base.acl"
-    local domain_acl="$CONF_DIR/proxy_domains.acl"
-    local target_acl="$RUN_DIR/shadowproxy-dns.acl"
+	prepare_run_dir
 
-    if [ -f "$domain_acl" ]; then
-        awk '
-        /\{proxy_domains\}/ {
-            while ((getline line < domain_file) > 0) {
-                sub(/\r$/, "", line)
-                if (line ~ /^[^#[:space:]]/) print "||" line
-            }
-            close(domain_file)
-            next
-        }
-        { print }
-        ' domain_file="$domain_acl" "$base_acl" > "$target_acl"
-    else
-        _info "$domain_acl not found, copying base ACL only."
-        cp -f "$base_acl" "$target_acl"
-    fi
+	local base_acl="$CONF_DIR/shadowproxy-dns-base.acl"
+	local domain_acl="$CONF_DIR/proxy_domains.acl"
+	local target_acl="$RUN_DIR/shadowproxy-dns.acl"
+	local tmp_acl="${target_acl}.tmp.$$"
+
+	if [ ! -f "$base_acl" ]; then
+		_error "Base DNS ACL file missing: $base_acl"
+		return 1
+	fi
+
+	_info "Updating custom proxy domains in RAM..."
+
+	if [ -f "$domain_acl" ]; then
+		awk '
+			/\{proxy_domains\}/ {
+				while ((getline line < domain_file) > 0) {
+					sub(/\r$/, "", line)
+					sub(/#.*/, "", line)
+					gsub(/^[[:space:]]+|[[:space:]]+$/, "", line)
+					if (line != "") print "||" line
+				}
+				close(domain_file)
+				next
+			}
+			{ print }
+		' domain_file="$domain_acl" "$base_acl" > "$tmp_acl" || {
+			rm -f "$tmp_acl"
+			return 1
+		}
+		mv -f "$tmp_acl" "$target_acl"
+	else
+		_info "$domain_acl not found, copying base ACL only."
+		cp -f "$base_acl" "$tmp_acl" && mv -f "$tmp_acl" "$target_acl" || {
+			rm -f "$tmp_acl"
+			return 1
+		}
+	fi
+}
+
+clear_route() {
+	local fam tries
+	for fam in "-4" "-6"; do
+		tries=0
+		while [ "$tries" -lt 16 ] && ip "$fam" rule del fwmark "$PROXY_FWMARK" table "$PROXY_TABLE" 2>/dev/null; do
+			tries=$((tries + 1))
+		done
+		ip "$fam" route flush table "$PROXY_TABLE" 2>/dev/null || true
+	done
+}
+
+ensure_route() {
+	if ! ip -4 rule show 2>/dev/null | grep -Eq "fwmark ${PROXY_FWMARK}(/| ).*lookup ${PROXY_TABLE}"; then
+		ip -4 rule add fwmark "$PROXY_FWMARK" table "$PROXY_TABLE" pref "$PROXY_RULE_PREF" 2>/dev/null || {
+			_error "Failed to add IPv4 policy route rule."
+			return 1
+		}
+	fi
+
+	ip -4 route replace local 0.0.0.0/0 dev lo table "$PROXY_TABLE" 2>/dev/null || {
+		_error "Failed to add IPv4 local TPROXY route."
+		clear_route
+		return 1
+	}
+
+	if ! ip -6 rule show 2>/dev/null | grep -Eq "fwmark ${PROXY_FWMARK}(/| ).*lookup ${PROXY_TABLE}"; then
+		ip -6 rule add fwmark "$PROXY_FWMARK" table "$PROXY_TABLE" pref "$PROXY_RULE_PREF" 2>/dev/null || true
+	fi
+	ip -6 route replace local ::/0 dev lo table "$PROXY_TABLE" 2>/dev/null || true
+
+	return 0
+}
+
+update_nftables() {
+	local atomic_file="$RUN_DIR/shadowproxy_atomic.nft"
+	local tmp_atomic="${atomic_file}.tmp.$$"
+	local error_log="$RUN_DIR/nft_error.log.$$"
+	local config_file="$RUN_DIR/config.json"
+	local tproxy_port="$1"
+	local server_ips=""
+	local f
+
+	prepare_run_dir
+
+	if [ -z "$tproxy_port" ] || [ "$tproxy_port" = "0" ]; then
+		_info "redir_port is 0 (TPROXY disabled). Cleaning up nftables and policy routes."
+		nft delete table inet shadowproxy-mangle 2>/dev/null || true
+		clear_route
+		rm -f "$atomic_file" "$RUN_DIR"/nft_error.log*
+		return 0
+	fi
+
+	for f in "$CONF_DIR/shadowproxy.nft" "$CONF_DIR/chnip4.ips" "$CONF_DIR/chnip6.ips"; do
+		if [ ! -f "$f" ]; then
+			_error "Required nftables file missing: $f"
+			return 1
+		fi
+	done
+
+	if [ -f "$config_file" ]; then
+		server_ips="$(jsonfilter -i "$config_file" -e '@.servers[*].server' 2>/dev/null)"
+	fi
+
+	_info "Applying nftables rules with TPROXY port: ${tproxy_port}"
+
+	{
+		echo "table inet shadowproxy-mangle {}"
+		echo "delete table inet shadowproxy-mangle"
+		cat "$CONF_DIR/shadowproxy.nft"
+
+		{
+			[ -f "$CONF_DIR/bypass_ipset.acl" ] && cat "$CONF_DIR/bypass_ipset.acl"
+			[ -n "$server_ips" ] && printf '\n%s\n' "$server_ips"
+		} | awk '
+			BEGIN {
+				v4 = ""
+				v6 = ""
+			}
+			{
+				sub(/\r$/, "")
+				sub(/#.*/, "")
+				gsub(/^[[:space:]]+|[[:space:]]+$/, "")
+				if ($0 == "") next
+				if ($0 ~ /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+(\/[0-9]+)?$/) {
+					v4 = v4 "    " $0 ",\n"
+				} else if ($0 ~ /^[0-9a-fA-F:]+(\/[0-9]+)?$/ && $0 ~ /:/) {
+					v6 = v6 "    " $0 ",\n"
+				}
+			}
+			END {
+				if (v4 != "") print "add element inet shadowproxy-mangle whitelist_v4_set {\n" v4 "}"
+				if (v6 != "") print "add element inet shadowproxy-mangle whitelist_v6_set {\n" v6 "}"
+			}
+		'
+	} > "$tmp_atomic" || {
+		rm -f "$tmp_atomic"
+		return 1
+	}
+
+	mv -f "$tmp_atomic" "$atomic_file"
+
+	if ! nft -f "$atomic_file" -Dtproxy_port="${tproxy_port}" 2>"$error_log"; then
+		_error "Failed to load nftables rules atomically! Error details:"
+		_error "$(cat "$error_log" 2>/dev/null)"
+		mv -f "$error_log" "$RUN_DIR/nft_error.log" 2>/dev/null || rm -f "$error_log"
+		return 1
+	fi
+
+	_info "Nftables rules loaded successfully."
+	rm -f "$error_log" "$RUN_DIR"/nft_error.log*
+	return 0
 }
 
 start_shadowproxy() {
-    _info "Starting instance with nofile limit derived from config: ${NOFILE_LIMIT}"
+	_info "Starting instance with nofile limit: ${NOFILE_LIMIT}"
 
-    procd_open_instance shadowproxy
-    procd_set_param command /usr/bin/sslocal -c "$RUN_DIR/config.json"
-    procd_set_param file "$RUN_DIR/config.json"
-    procd_set_param respawn ${respawn_threshold:-3600} ${respawn_timeout:-5} ${respawn_retry:-2}
-    procd_set_param stdout 1
-    procd_set_param stderr 1
-    procd_set_param limits nofile="${NOFILE_LIMIT} ${NOFILE_LIMIT}"
-    procd_close_instance
+	procd_open_instance shadowproxy
+	procd_set_param command /usr/bin/sslocal -c "$RUN_DIR/config.json"
+	procd_set_param file "$RUN_DIR/config.json"
+	[ -f "$RUN_DIR/shadowproxy-dns.acl" ] && procd_append_param file "$RUN_DIR/shadowproxy-dns.acl"
+	procd_set_param respawn "${respawn_threshold:-3600}" "${respawn_timeout:-5}" "${respawn_retry:-5}"
+	procd_set_param stdout 1
+	procd_set_param stderr 1
+	procd_set_param limits nofile="${NOFILE_LIMIT} ${NOFILE_LIMIT}"
+	procd_close_instance
+}
+
+cleanup_runtime() {
+	_info "Stopping shadowproxy service."
+	nft delete table inet shadowproxy-mangle 2>/dev/null || true
+	clear_route
+	rm -f "$RUN_DIR/config.json" "$RUN_DIR/shadowproxy_atomic.nft" \
+		"$RUN_DIR/shadowproxy-dns.acl" "$RUN_DIR"/nft_error.log* \
+		"$RUN_DIR"/ucode_error.log* "$RUN_DIR"/*.tmp.* 2>/dev/null || true
 }
 
 start_service() {
-    local enabled="$(uci -q get shadowproxy.@main[0].enabled)"
-    
-    if [ "$enabled" = "0" ]; then
-        _info "Service shadowproxy is not enabled. Cleaning up..."
-        stop_service
-        return 0
-    fi
+	acquire_lock || return 1
 
-    _info "Starting shadowproxy service."
+	local enabled tproxy_port
+	enabled="$(uci_get_main "enabled" "0")"
 
-    if [ ! -x "/usr/bin/sslocal" ]; then
-        _error "/usr/bin/sslocal does not exist or is not executable, please install it."
-        return 1
-    fi
+	if [ "$enabled" != "1" ]; then
+		_info "Service shadowproxy is disabled. Cleaning up..."
+		cleanup_runtime
+		release_lock
+		return 0
+	fi
 
-    generate_config_json || return 1
+	_info "Starting shadowproxy service."
 
-    check_wan_nat
-    config_route
-    update_nftables
-    update_proxy_domains
-    start_shadowproxy
+	if [ ! -x "/usr/bin/sslocal" ]; then
+		_error "/usr/bin/sslocal does not exist or is not executable, please install it."
+		release_lock
+		return 1
+	fi
+
+	if ! generate_config_json || ! update_proxy_domains; then
+		release_lock
+		return 1
+	fi
+
+	tproxy_port="$(get_tproxy_port)"
+
+	if [ -n "$tproxy_port" ] && [ "$tproxy_port" != "0" ]; then
+		check_wan_nat
+		if ! ensure_route; then
+			release_lock
+			return 1
+		fi
+		if ! update_nftables "$tproxy_port"; then
+			clear_route
+			release_lock
+			return 1
+		fi
+	else
+		update_nftables "0"
+	fi
+
+	start_shadowproxy
+	release_lock
 }
 
 stop_service() {
-    _info "Stopping shadowproxy service."
-    nft destroy table inet shadowproxy-mangle 2>/dev/null
-    clear_route
-    rm -rf "$RUN_DIR"/* 2>/dev/null || true
+	acquire_lock || return 1
+	cleanup_runtime
+	release_lock
+}
+
+ifup_check() {
+	local enabled tproxy_port
+	enabled="$(uci_get_main "enabled" "0")"
+	[ "$enabled" = "1" ] || return 0
+
+	if ! procd_running "$NAME" shadowproxy; then
+		start
+		return $?
+	fi
+
+	tproxy_port="$(get_tproxy_port)"
+	[ -n "$tproxy_port" ] && [ "$tproxy_port" != "0" ] || return 0
+
+	acquire_lock || return 1
+	check_wan_nat
+
+	if ! ip -4 rule show 2>/dev/null | grep -Eq "fwmark ${PROXY_FWMARK}(/| ).*lookup ${PROXY_TABLE}" || \
+	   [ -z "$(ip -4 route show table "$PROXY_TABLE" 2>/dev/null)" ]; then
+		_info "TPROXY route missing on WAN up, restoring..."
+		ensure_route
+	fi
+
+	if ! nft list table inet shadowproxy-mangle >/dev/null 2>&1; then
+		_info "Nftables table missing on WAN up, restoring..."
+		update_nftables "$tproxy_port"
+	fi
+
+	release_lock
 }
 
 service_triggers() {
-    procd_add_reload_trigger "shadowproxy"
-    
-    local iface
-    for iface in $(uci -q show network | grep -E '^network\.[a-zA-Z0-9_]+=interface' | cut -d. -f2 | cut -d= -f1); do
-        case "$iface" in
-            loopback|lan|lan6|docker*)
-                ;;
-            *)
-                procd_add_interface_trigger "interface.*" "$iface" /etc/init.d/shadowproxy reload
-                ;;
-        esac
-    done
+	procd_add_reload_trigger "shadowproxy" "firewall"
+
+	local iface
+	for iface in $(get_all_wan_ifaces); do
+		procd_add_interface_trigger "interface.*.up" "$iface" /etc/init.d/shadowproxy ifup_check
+	done
 }
